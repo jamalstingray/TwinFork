@@ -1,0 +1,104 @@
+name: Publish TwinFork to Open VSX
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Existing signed GitHub release version, without v (newer than 0.1.0)'
+        required: true
+        type: string
+      publish:
+        description: 'Publish after verification (leave unchecked to validate only)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: openvsx-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'uniqueopensource/TwinFork' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Download and verify the signed release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          python3 -c 'import sys; assert tuple(map(int, sys.argv[1].split("."))) > (0,1,0), "Already released version"' "$VERSION"
+          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName | jq -e --arg tag "v$VERSION" '.isDraft == false and .isPrerelease == false and .tagName == $tag'
+          mkdir verified
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir verified --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json
+          cd verified
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/v$VERSION"
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            file="TwinFork-$VERSION-$target.vsix"
+            gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir . --pattern "$file" --pattern "$file.sigstore.json"
+            cosign verify-blob --bundle "$file.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
+            python3 - "$file" "$VERSION" "$target" <<'PY'
+          import hashlib, json, re, sys, zipfile
+          from xml.etree import ElementTree
+          name, version, target = sys.argv[1:]
+          with open("SHA256SUMS", encoding="utf-8") as manifest:
+              entries = [line.split() for line in manifest if line.strip()]
+          matches = [e[0] for e in entries if len(e) == 2 and e[1] == name]
+          assert len(matches) == 1 and re.fullmatch(r"[a-f0-9]{64}", matches[0])
+          with open(name, "rb") as package:
+              assert hashlib.file_digest(package, "sha256").hexdigest() == matches[0]
+          with zipfile.ZipFile(name) as package:
+              meta = json.loads(package.read("extension/package.json"))
+              assert (meta["publisher"], meta["name"], meta["version"]) == ("uniqueoss", "twinfork", version)
+              manifest = ElementTree.fromstring(package.read("extension.vsixmanifest"))
+              identities = [el for el in manifest.iter() if el.tag.rsplit("}", 1)[-1] == "Identity"]
+              assert len(identities) == 1 and identities[0].attrib.get("TargetPlatform") == target
+          PY
+          done
+          sha256sum -- *.vsix > verified-sha256sums
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-openvsx-packages
+          path: |
+            verified/*.vsix
+            verified/verified-sha256sums
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: inputs.publish && github.repository == 'uniqueopensource/TwinFork' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: openvsx-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-openvsx-packages
+          path: verified
+      - name: Install the lockfile-pinned Open VSX CLI without lifecycle scripts
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node -e "if (require('./node_modules/ovsx/package.json').version !== '1.5.0') process.exit(1)"
+      - name: Publish verified platform packages via OIDC
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          unset OVSX_PAT
+          (cd verified && sha256sum -c verified-sha256sums)
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            ./node_modules/.bin/ovsx publish "verified/TwinFork-$VERSION-$target.vsix" --trusted-publishing
+          done
