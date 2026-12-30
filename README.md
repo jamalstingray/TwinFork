@@ -154,3 +154,5 @@ Use synthetic workloads. With `live-broker`, TwinFork creates new topics and con
 
 [MIT](LICENSE). The bundled Action includes third-party license notices in its distribution directory.
 
+<!-- CONTRIBUTORS:START -->
+<!-- CONTRIBUTORS:END -->
