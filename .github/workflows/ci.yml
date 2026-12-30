@@ -102,8 +102,12 @@ jobs:
           npx --no-install playwright install --with-deps chromium
           timeout 240 npm run host-test:web
   macos:
-    name: Native APFS, Seatbelt and DYLD
-    runs-on: macos-latest
+    name: Native APFS, Seatbelt and DYLD on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
